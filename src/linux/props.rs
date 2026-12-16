@@ -195,13 +195,8 @@ pub(crate) fn work_area(monitor: Rect, struts: &[(Edge, Rect)], workarea: Option
 /// The `_NET_WORKAREA` entry of the current desktop (four values per
 /// desktop: x, y, width, height).
 pub(crate) fn workarea(value: &[u32], current_desktop: u32) -> Option<Rect> {
-    let chunk = value.chunks_exact(4).nth(current_desktop as usize)?;
-    let rect = Rect::new(
-        chunk[0] as i32,
-        chunk[1] as i32,
-        chunk[2] as i32,
-        chunk[3] as i32,
-    );
+    let [x, y, width, height] = *value.as_chunks::<4>().0.get(current_desktop as usize)?;
+    let rect = Rect::new(x as i32, y as i32, width as i32, height as i32);
     (rect.width > 0 && rect.height > 0).then_some(rect)
 }
 
