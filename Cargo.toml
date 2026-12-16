@@ -23,7 +23,7 @@ targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-
 [dependencies]
 
 [target."cfg(windows)".dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
