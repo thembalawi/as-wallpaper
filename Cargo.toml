@@ -1,0 +1,130 @@
+[package]
+name = "as-wallpaper"
+version = "1.0.0"
+authors = ["mbalawi (https://mbalawi.com)"]
+description = "Turn any window into a desktop wallpaper behind the icons, with input, levels and recovery."
+repository = "https://github.com/thembalawi/as-wallpaper"
+documentation = "https://docs.rs/as-wallpaper"
+edition = "2021"
+rust-version = "1.93.0"
+license = "MIT"
+readme = "README.md"
+keywords = ["wallpaper", "desktop", "window", "live-wallpaper", "desktop-widget"]
+categories = ["gui", "os::windows-apis", "os::macos-apis", "os::unix-apis"]
+include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[workspace]
+members = ["tools/probe"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+
+[dependencies]
+
+[target."cfg(windows)".dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# Linux (X11 and XWayland): the pure-Rust connection only, no libxcb.
+[target.'cfg(target_os = "linux")'.dependencies.x11rb]
+version = "0.14"
+default-features = false
+features = ["dpms", "randr", "res", "screensaver", "shape", "xfixes", "xinput", "xkb"]
+
+# macOS: the objc2 family at tao's versions, without exception features.
+[target.'cfg(target_os = "macos")'.dependencies.objc2]
+version = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies.block2]
+version = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies.dispatch2]
+version = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSString",
+    "NSThread",
+    "NSValue",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGError",
+    "CGEvent",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGSession",
+    "CGWindow",
+    "CGWindowLevel",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFPreferences",
+    "CFRunLoop",
+    "CFString",
+    "CFUUID",
+]

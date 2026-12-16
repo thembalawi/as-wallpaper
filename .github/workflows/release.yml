@@ -1,0 +1,591 @@
+name: Release
+
+# Publishes as-wallpaper to crates.io through trusted publishing (OIDC): no
+# crates.io token is stored anywhere. Five jobs, each with only the permission
+# it needs:
+#
+#   version  contents: read   Cargo.toml against crates.io and Releases
+#   build    contents: read   CI's checks (fmt on stable) and `cargo package`
+#                             on Windows; inspects the .crate and records its
+#                             file list and the commit as job outputs
+#   check    contents: read   CI's Linux checks (with the X11 tests in four
+#                             desktop setups) and macOS checks, on the
+#                             pinned toolchain; publish waits for it
+#   publish  id-token: write  Windows; environment `crates-io` (an
+#                             approval click); checks it holds the commit and
+#                             file list `build` inspected, then `cargo publish
+#                             --no-verify`, so no build runs while the token
+#                             exists
+#   release  contents: write  tags v<version> and creates the GitHub Release
+#
+# A push that changes no version stops after `version` and never asks for
+# approval. Neither does a push before the first publish: crates.io accepts a
+# trusted publisher only for a crate that exists, so the first version is
+# published by hand (.claude/skills/as-wallpaper-release) and main is pushed
+# after.
+#
+# To release: bump `version` in Cargo.toml (with Cargo.lock) and add a
+# `## <version> - <date>` section to CHANGELOG.md in the same commit, then
+# push to main.
+#
+# Retry: a failed job after a successful publish is retried with "Re-run
+# failed jobs": `publish` finds the version on crates.io and skips the
+# publish steps. A later run on main also creates a missing Release for
+# a version already on crates.io, tagging the commit crates.io recorded for
+# its trusted publish. A version without that record (the hand-published
+# first one) names no commit, so it is never tagged here: it is tagged by
+# hand.
+#
+# Every action is pinned by full commit SHA; the comment names its release.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CRATE: as-wallpaper
+  # crates.io asks every API client for a user agent that names it.
+  USER_AGENT: as-wallpaper-release (${{ github.server_url }}/${{ github.repository }})
+  # The declared rust-version, which CI also builds; build and publish use
+  # the same toolchain. Raise it with rust-version in Cargo.toml. Only
+  # rustfmt runs on stable, as in CI.
+  RUST_TOOLCHAIN: "1.93.0"
+
+jobs:
+  version:
+    name: version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.compare.outputs.version }}
+      publish: ${{ steps.compare.outputs.publish }}
+      release: ${{ steps.compare.outputs.release }}
+    steps:
+      # A full checkout: cargo metadata loads every workspace member and
+      # target, so Cargo.toml alone is not enough.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare Cargo.toml with crates.io and GitHub
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          package=$(cargo metadata --no-deps --format-version 1 |
+            jq -c '.workspace_default_members[0] as $id | .packages[] | select(.id == $id)')
+          name=$(jq -r '.name' <<<"$package")
+          version=$(jq -r '.version' <<<"$package")
+          if [ "$name" != "$CRATE" ]; then
+            echo "::error::Cargo.toml name is '$name', expected '$CRATE'"
+            exit 1
+          fi
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Cargo.toml version '$version' is not a plain x.y.z release"
+            exit 1
+          fi
+
+          # crates.io: 200 describes the crate; 404 means it does not exist
+          # yet; anything else stops the run instead of guessing.
+          crate_json="$RUNNER_TEMP/crate.json"
+          code=$(curl -sS --retry 3 --retry-all-errors -A "$USER_AGENT" -o "$crate_json" -w '%{http_code}' \
+            "https://crates.io/api/v1/crates/$CRATE")
+          case "$code" in
+            200)
+              latest=$(jq -r '.crate.max_stable_version // ""' "$crate_json")
+              ;;
+            404)
+              # Not on crates.io at all. The first version is published by
+              # hand, never by this workflow: stop before any approval is asked.
+              echo "::warning::$CRATE is not on crates.io yet: publish $version by hand first (.claude/skills/as-wallpaper-release), then this workflow takes over"
+              {
+                echo "version=$version"
+                echo "publish=false"
+                echo "release=false"
+              } >> "$GITHUB_OUTPUT"
+              {
+                echo "### $CRATE $version"
+                echo ""
+                echo "$CRATE is not on crates.io yet. The first version is published by hand; nothing to do here."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            *)
+              echo "::error::crates.io answered HTTP $code for $CRATE"
+              exit 1
+              ;;
+          esac
+
+          # This version: 200 published (yanked or not), 404 not yet.
+          code=$(curl -sS --retry 3 --retry-all-errors -A "$USER_AGENT" -o /dev/null -w '%{http_code}' \
+            "https://crates.io/api/v1/crates/$CRATE/$version")
+          case "$code" in
+            200) published=true ;;
+            404) published=false ;;
+            *)
+              echo "::error::crates.io answered HTTP $code for $CRATE $version"
+              exit 1
+              ;;
+          esac
+          if [ "$published" = false ] && [ -n "$latest" ]; then
+            highest=$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -1)
+            if [ "$highest" != "$version" ] || [ "$latest" = "$version" ]; then
+              echo "::error::$CRATE $version is not newer than latest $latest on crates.io"
+              exit 1
+            fi
+          fi
+
+          # GitHub Release for v<version>: 200 exists, 404 missing.
+          code=$(curl -sS --retry 3 --retry-all-errors -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v$version")
+          case "$code" in
+            200) release=false ;;
+            404) release=true ;;
+            *)
+              echo "::error::GitHub answered HTTP $code for the v$version release"
+              exit 1
+              ;;
+          esac
+
+          publish=true
+          [ "$published" = true ] && publish=false
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### $CRATE $version"
+            echo ""
+            if [ "$publish" = true ]; then
+              echo "Not on crates.io yet (latest ${latest:-none}): build, then publish after approval."
+            else
+              echo "Already on crates.io: nothing to publish, no approval asked."
+            fi
+            if [ "$release" = true ]; then
+              echo "GitHub Release v$version is missing."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      files: ${{ steps.inspect.outputs.files }}
+      files-sha256: ${{ steps.inspect.outputs.files-sha256 }}
+      commit: ${{ steps.inspect.outputs.commit }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Changelog has this version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if ! awk -v ver="$VERSION" '$1 == "##" && $2 == ver { found = 1 } END { exit !found }' CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $VERSION - <date>' section"
+            exit 1
+          fi
+
+      # The runner's own rustup: no third-party action holds the toolchain.
+      - name: Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c clippy \
+            -t x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,x86_64-unknown-linux-gnu,aarch64-apple-darwin
+          rustup toolchain install stable --profile minimal -c rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+        timeout-minutes: 10
+
+      # rustfmt output can differ between releases; stable is the reference.
+      - name: Format
+        run: cargo +stable fmt --all --check
+        timeout-minutes: 2
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        timeout-minutes: 10
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+        timeout-minutes: 10
+
+      - name: Comment and public file checks
+        run: cargo test --locked --test comments --test public_files
+        timeout-minutes: 10
+
+      - name: Doc tests
+        run: cargo test --doc --locked
+        timeout-minutes: 5
+
+      - name: Docs
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+        timeout-minutes: 5
+
+      - name: Other targets
+        run: |
+          set -euo pipefail
+          for target in aarch64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            cargo check -p as-wallpaper --lib --locked --target "$target"
+          done
+        timeout-minutes: 10
+
+      - name: Package
+        run: cargo package --locked
+        timeout-minutes: 10
+
+      - name: Inspect the package
+        id: inspect
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/check-package.sh
+          crate="$CRATE-$VERSION.crate"
+          # Relative names: GNU tar reads a drive letter as a remote host.
+          path="target/package/$crate"
+          count=$(find target/package -maxdepth 1 -name '*.crate' | wc -l)
+          if [ ! -f "$path" ] || [ "$count" != 1 ]; then
+            echo "::error::expected exactly $crate in target/package"
+            exit 1
+          fi
+          sha256=$(sha256sum "$path" | cut -d' ' -f1)
+          # The same normalisation as scripts/check-package.sh, so the
+          # publish job compares its own list with this one as built.
+          files=$(cargo package --list --locked | tr -d '\r' | tr '\\' / | LC_ALL=C sort)
+          files_sha256=$(sha256sum <<<"$files" | cut -d' ' -f1)
+          commit=$(git rev-parse HEAD)
+          {
+            echo "files-sha256=$files_sha256"
+            echo "commit=$commit"
+            echo "files<<FILES_END"
+            echo "$files"
+            echo "FILES_END"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### $crate"
+            echo ""
+            echo "sha256 \`$sha256\`, commit \`$commit\`"
+            echo ""
+            echo '```txt'
+            tar -tzvf "$path"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tar -tzvf "$path"
+
+  # The crate compiles different code on Linux and macOS, so CI's checks for
+  # those runners run here too, on the toolchain build uses. Nothing is
+  # packaged here: the crate is the same files on every runner.
+  check:
+    name: check (${{ matrix.os }})
+    needs: version
+    if: needs.version.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: X11 test packages
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils x11-xserver-utils xdotool wmctrl dbus-x11 \
+            xfwm4 xfdesktop4 openbox picom
+        timeout-minutes: 10
+
+      - name: Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c clippy
+          if [ "$RUNNER_OS" = macOS ]; then
+            rustup target add --toolchain "$RUST_TOOLCHAIN" x86_64-apple-darwin
+          fi
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+        timeout-minutes: 10
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        timeout-minutes: 10
+
+      - name: Lint x86_64
+        if: runner.os == 'macOS'
+        run: cargo clippy -p as-wallpaper --lib --locked --target x86_64-apple-darwin -- -D warnings
+        timeout-minutes: 10
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+        timeout-minutes: 10
+
+      - name: Comment and public file checks
+        run: cargo test --locked --test comments --test public_files
+        timeout-minutes: 10
+
+      - name: Doc tests
+        run: cargo test --doc --locked
+        timeout-minutes: 5
+
+      - name: Docs
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+        timeout-minutes: 5
+
+      - name: X11 tests, four desktop setups
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for variant in LAB_WM=xfwm4 LAB_DESKTOP=none LAB_DESKTOP=fake-argb LAB_WM=openbox; do
+            echo "== $variant"
+            env "$variant" LAB_LOGS="$RUNNER_TEMP/lab-logs/$variant" \
+              bash tools/lab/run.sh cargo test --locked --test x11 -- --test-threads=1
+          done
+        timeout-minutes: 80
+
+      - name: X11 test logs
+        if: failure() && runner.os == 'Linux'
+        run: |
+          find "$RUNNER_TEMP/lab-logs" -type f -name '*.log' -print -exec cat {} \; || true
+        timeout-minutes: 2
+
+  publish:
+    name: publish
+    needs: [version, build, check]
+    if: needs.version.outputs.publish == 'true'
+    # Windows, like the build: the code under test is Windows code.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/${{ env.CRATE }}/${{ needs.version.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain is the pinned version
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          actual=$(rustc --version)
+          echo "$actual, $(cargo --version)"
+          if [[ "$actual" != "rustc $RUST_TOOLCHAIN "* ]]; then
+            echo "::error::rustc is '$actual', expected $RUST_TOOLCHAIN"
+            exit 1
+          fi
+        timeout-minutes: 5
+
+      - name: The commit and files are the ones build inspected
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          FILES: ${{ needs.build.outputs.files }}
+          EXPECTED: ${{ needs.build.outputs.files-sha256 }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          if [ -z "$COMMIT" ] || [ "$head" != "$COMMIT" ]; then
+            echo "::error::this job is at $head, the build job inspected '$COMMIT'"
+            exit 1
+          fi
+          files=$(cargo package --list --locked | tr -d '\r' | tr '\\' / | LC_ALL=C sort)
+          actual=$(sha256sum <<<"$files" | cut -d' ' -f1)
+          if [ -z "$EXPECTED" ] || [ "$actual" != "$EXPECTED" ]; then
+            echo "::error::the package file list (sha256 $actual) is not the one the build job inspected ($EXPECTED)"
+            diff <(echo "$FILES") <(echo "$files") || true
+            exit 1
+          fi
+          echo "commit $head and file list sha256 $actual match the build job"
+        timeout-minutes: 5
+
+      # A re-run of failed jobs after a publish that succeeded finds the
+      # version on crates.io: nothing to publish, and the release job goes on.
+      - name: Already on crates.io
+        id: registry
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS --retry 3 --retry-all-errors -o /dev/null -w '%{http_code}' \
+            -A "$USER_AGENT" "https://crates.io/api/v1/crates/$CRATE/$VERSION")
+          case "$code" in
+            200)
+              echo "$CRATE $VERSION is already on crates.io: skipped"
+              echo "- $CRATE $VERSION: already on crates.io, skipped." >> "$GITHUB_STEP_SUMMARY"
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::crates.io answered HTTP $code for $CRATE $VERSION"
+              exit 1
+              ;;
+          esac
+        timeout-minutes: 5
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.registry.outputs.published == 'false'
+        id: auth
+
+      - name: Publish
+        if: steps.registry.outputs.published == 'false'
+        # crates-io-auth-action exchanged this job's OIDC identity for a
+        # short-lived publish token; it revokes the token when the job ends.
+        # --no-verify: no build script or dependency runs while it exists.
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! cargo publish --locked --no-verify; then
+            echo "::error title=cargo publish failed::An authentication error here usually means crates.io did not accept this run as a trusted publisher. On crates.io, $CRATE, Settings, Trusted Publishing: GitHub, owner thembalawi, repository as-wallpaper, workflow release.yml, environment crates-io."
+            exit 1
+          fi
+          echo "- $CRATE $VERSION: published." >> "$GITHUB_STEP_SUMMARY"
+        timeout-minutes: 10
+
+  release:
+    name: release
+    needs: [version, publish]
+    # After this run's publish, or for a version already on crates.io whose
+    # Release is missing. Never after a failed or cancelled publish.
+    if: >-
+      always() &&
+      needs.version.result == 'success' &&
+      needs.version.outputs.release == 'true' &&
+      (needs.publish.result == 'success' ||
+       (needs.version.outputs.publish == 'false' && needs.publish.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Find the published commit
+        id: target
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PUBLISHED_HERE: ${{ needs.publish.result == 'success' }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISHED_HERE" = true ]; then
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Published by an earlier run: tag the commit crates.io recorded
+          # from that run's trusted publish, not whatever main is now.
+          version_json="$RUNNER_TEMP/version.json"
+          code=$(curl -sS --retry 3 --retry-all-errors -A "$USER_AGENT" -o "$version_json" -w '%{http_code}' \
+            "https://crates.io/api/v1/crates/$CRATE/$VERSION")
+          if [ "$code" != 200 ]; then
+            echo "::error::crates.io answered HTTP $code for $CRATE $VERSION"
+            exit 1
+          fi
+          if [ "$(jq -r '.version.trustpub_data // "" | type' "$version_json")" != object ]; then
+            # Only the hand-published first version has no trusted-publish
+            # record, and nothing here says which commit it was packed from:
+            # main may have moved on. Never guess; it is tagged by hand.
+            echo "::warning::$CRATE $VERSION was not published by a workflow, so no commit to tag: tag v$VERSION by hand (.claude/skills/as-wallpaper-release)"
+            {
+              echo "### v$VERSION not tagged"
+              echo ""
+              echo "$CRATE $VERSION was published by hand. Tag it by hand at the commit it was packed from."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          provider=$(jq -r '.version.trustpub_data.provider' "$version_json")
+          repo=$(jq -r '.version.trustpub_data.repository' "$version_json")
+          sha=$(jq -r '.version.trustpub_data.sha' "$version_json")
+          if [ "$provider" != github ] || [ "$repo" != "$GITHUB_REPOSITORY" ] || ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::crates.io records $CRATE $VERSION as published by $provider $repo at '$sha', not this repository"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.target.outputs.sha != ''
+        with:
+          ref: ${{ steps.target.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      - name: Tag and create the GitHub Release
+        if: steps.target.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists"
+            exit 0
+          fi
+          notes="$RUNNER_TEMP/notes.md"
+          awk -v ver="$VERSION" '
+            $1 == "##" && $2 == ver { on = 1; next }
+            on && $1 == "##" { exit }
+            on { print }
+          ' CHANGELOG.md > "$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            echo "::error::CHANGELOG.md at $TARGET has no notes under '## $VERSION'"
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$TARGET" \
+            --title "$tag" --notes-file "$notes"
+          {
+            echo "### Released $tag"
+            echo ""
+            echo "Tag \`$tag\` at \`$TARGET\`, notes from CHANGELOG.md."
+          } >> "$GITHUB_STEP_SUMMARY"

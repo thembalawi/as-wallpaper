@@ -1,0 +1,84 @@
+name: Bug report
+description: Something as-wallpaper does wrong
+labels: [bug]
+body:
+  - type: input
+    id: crate-version
+    attributes:
+      label: as-wallpaper version
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: rustc-version
+    attributes:
+      label: rustc --version
+      placeholder: "rustc 1.93.0"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and version
+      description: The operating system, its version or build, and the CPU architecture.
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Host
+      description: What creates the window you pass to the crate.
+      options:
+        - Tauri
+        - Electron
+        - winit
+        - Plain native window
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: monitors
+    attributes:
+      label: Monitors
+      description: How many, and their resolution and scale.
+      placeholder: "2: 2560x1440 at 100%, 1920x1080 at 125%"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Rust code that reproduces the problem
+      description: Trim it down as far as you can; one window and one call beat your whole app.
+      render: rust
+      placeholder: |
+        use as_wallpaper::{AttachOptions, Event, MonitorSelector, Placement};
+
+        as_wallpaper::init(|event: Event| println!("{event:?}"))?;
+        // On the thread that owns the window:
+        as_wallpaper::attach(hwnd, AttachOptions {
+            placement: Placement::Monitor(MonitorSelector::Primary),
+            ..Default::default()
+        })?;
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs actual
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+  - type: textarea
+    id: dump
+    attributes:
+      label: dump_desktop() output
+      description: Paste `as_wallpaper::dump_desktop()` while the problem shows.
+      render: text
+  - type: textarea
+    id: events
+    attributes:
+      label: Events
+      description: What the event sink received, printed with `{event:?}`.
+      render: text

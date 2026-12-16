@@ -1,0 +1,22 @@
+name: Feature request
+description: Something as-wallpaper should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: The wallpaper app you are building and where it hurts, not just the feature you want.
+    validations:
+      required: true
+  - type: textarea
+    id: api
+    attributes:
+      label: Proposed API sketch
+      description: What would the function, option or event look like? Rough is fine.
+      render: rust
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you tried, or why existing options (placement, levels, input, events…) don't cover it.

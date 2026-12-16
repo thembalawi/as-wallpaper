@@ -1,0 +1,245 @@
+name: CI
+
+# Every action is pinned by full commit SHA; the comment names its release.
+# Dependabot (monthly) bumps the SHA and the comment together.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows:
+    name: Windows (Rust ${{ matrix.toolchain }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.93.0 is the declared rust-version: the floor must build too.
+        toolchain: ["1.93.0", "stable"]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner's own rustup: no third-party action holds the toolchain.
+      - name: Rust toolchain
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal -c rustfmt,clippy \
+            -t x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,x86_64-unknown-linux-gnu,aarch64-apple-darwin
+          rustup default "$TOOLCHAIN"
+          rustc --version
+        timeout-minutes: 10
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # rustfmt output can differ between releases; stable is the reference.
+      - name: Format
+        if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+        timeout-minutes: 2
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        timeout-minutes: 10
+
+      # Pure logic only: the window tests in tests/ need a live desktop with
+      # explorer, which a CI runner does not guarantee.
+      - name: Unit tests
+        run: cargo test --lib --locked
+        timeout-minutes: 10
+
+      - name: Comment and public file checks
+        run: cargo test --locked --test comments --test public_files
+        timeout-minutes: 10
+
+      - name: Doc tests
+        run: cargo test --doc --locked
+        timeout-minutes: 5
+
+      - name: Docs
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+        timeout-minutes: 5
+
+      - name: Other targets
+        run: |
+          set -euo pipefail
+          for target in aarch64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            cargo check -p as-wallpaper --lib --locked --target "$target"
+          done
+        timeout-minutes: 10
+
+      - name: Package
+        run: cargo package --locked
+        timeout-minutes: 10
+
+      - name: Inspect the package
+        run: bash scripts/check-package.sh
+        timeout-minutes: 2
+
+  linux:
+    name: Linux (Rust ${{ matrix.toolchain }})
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.93.0", "stable"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: X11 test packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils x11-xserver-utils xdotool wmctrl dbus-x11 \
+            xfwm4 xfdesktop4 openbox picom
+        timeout-minutes: 10
+
+      - name: Rust toolchain
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal -c clippy
+          rustup default "$TOOLCHAIN"
+          rustc --version
+        timeout-minutes: 10
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        timeout-minutes: 10
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+        timeout-minutes: 10
+
+      - name: Comment and public file checks
+        run: cargo test --locked --test comments --test public_files
+        timeout-minutes: 10
+
+      - name: Doc tests
+        run: cargo test --doc --locked
+        timeout-minutes: 5
+
+      - name: Docs
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+        timeout-minutes: 5
+
+      - name: X11 tests, four desktop setups
+        run: |
+          set -euo pipefail
+          for variant in LAB_WM=xfwm4 LAB_DESKTOP=none LAB_DESKTOP=fake-argb LAB_WM=openbox; do
+            echo "== $variant"
+            env "$variant" LAB_LOGS="$RUNNER_TEMP/lab-logs/$variant" \
+              bash tools/lab/run.sh cargo test --locked --test x11 -- --test-threads=1
+          done
+        timeout-minutes: 80
+
+      - name: X11 test logs
+        if: failure()
+        run: |
+          find "$RUNNER_TEMP/lab-logs" -type f -name '*.log' -print -exec cat {} \; || true
+        timeout-minutes: 2
+
+  macos:
+    name: macOS (Rust ${{ matrix.toolchain }})
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.93.0", "stable"]
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal -c clippy -t aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default "$TOOLCHAIN"
+          rustc --version
+        timeout-minutes: 10
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        timeout-minutes: 10
+
+      - name: Lint x86_64
+        run: cargo clippy -p as-wallpaper --lib --locked --target x86_64-apple-darwin -- -D warnings
+        timeout-minutes: 10
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+        timeout-minutes: 10
+
+      - name: Comment and public file checks
+        run: cargo test --locked --test comments --test public_files
+        timeout-minutes: 10
+
+      - name: Doc tests
+        run: cargo test --doc --locked
+        timeout-minutes: 5
+
+      - name: Docs
+        run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+        timeout-minutes: 5
+
+  # The one required check (ruleset protect-main): green only when every
+  # job passed, so jobs can change without editing the ruleset.
+  ci:
+    if: always()
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every job passed
+        env:
+          WINDOWS: ${{ needs.windows.result }}
+          LINUX: ${{ needs.linux.result }}
+          MACOS: ${{ needs.macos.result }}
+        run: |
+          echo "windows: $WINDOWS"
+          echo "linux: $LINUX"
+          echo "macos: $MACOS"
+          test "$WINDOWS" = success
+          test "$LINUX" = success
+          test "$MACOS" = success

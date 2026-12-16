@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/thembalawi/as-wallpaper#readme
+    about: Install, use and the rules for hosts.
+  - name: Tauri apps
+    url: https://github.com/thembalawi/tauri-plugin-wallpaper/issues
+    about: A problem that shows only through tauri-plugin-wallpaper.
+  - name: Electron apps
+    url: https://github.com/thembalawi/electron-as-wallpaper/issues
+    about: A problem that shows only through electron-as-wallpaper.
