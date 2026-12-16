@@ -7,6 +7,10 @@ updates:
     groups:
       dependencies:
         patterns: ["*"]
+    # windows follows the release Tauri's webview2-com uses, so a Tauri app compiles one copy.
+    ignore:
+      - dependency-name: windows
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: github-actions
     directory: /
