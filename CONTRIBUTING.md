@@ -16,7 +16,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --lib --locked
 cargo test --doc --locked
-cargo test --locked --test comments --test public_files   # the comment and public file checks
+cargo test --locked --test readme   # the README support sentence check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 cargo check -p as-wallpaper --lib --locked --target <target>        # each of the targets above
 cargo package --locked

@@ -63,8 +63,8 @@ jobs:
         run: cargo test --lib --locked
         timeout-minutes: 10
 
-      - name: Comment and public file checks
-        run: cargo test --locked --test comments --test public_files
+      - name: README check
+        run: cargo test --locked --test readme
         timeout-minutes: 10
 
       - name: Doc tests
@@ -139,8 +139,8 @@ jobs:
         run: cargo test --lib --locked
         timeout-minutes: 10
 
-      - name: Comment and public file checks
-        run: cargo test --locked --test comments --test public_files
+      - name: README check
+        run: cargo test --locked --test readme
         timeout-minutes: 10
 
       - name: Doc tests
@@ -209,8 +209,8 @@ jobs:
         run: cargo test --lib --locked
         timeout-minutes: 10
 
-      - name: Comment and public file checks
-        run: cargo test --locked --test comments --test public_files
+      - name: README check
+        run: cargo test --locked --test readme
         timeout-minutes: 10
 
       - name: Doc tests
